@@ -1,4 +1,4 @@
-yfinance==0.2.38
-pandas==2.2.2
-numpy==1.26.4
-requests==2.31.0
+yfinance>=1.2.0          # or latest stable
+pandas>=2.3.3            # or >=3.0.0 if you want bleeding-edge
+numpy>=2.0.0             # numpy 2.x is fine with recent pandas
+requests>=2.32.0
