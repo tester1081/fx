@@ -1,6 +1,6 @@
-flask==3.0.3
-gunicorn==22.0.0
-requests==2.32.3
-numpy==1.26.4
-pandas==2.2.3
-yfinance==1.2.0
+flask
+gunicorn
+requests
+numpy
+pandas
+yfinance
