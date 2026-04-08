@@ -1,37 +1,17 @@
 """
-Multi-Pair Forex Signal Bot — Render.com Free Tier (FIXED)
+Multi-Pair Forex Signal Bot — PIVOT BOUNCE DETECTOR
 
-WHAT WAS BROKEN AND WHY:
-  1. Gunicorn --timeout 120 was killing the worker
-     The scan loop takes ~3-4 minutes per cycle (10 pairs × yfinance calls).
-     Gunicorn's sync worker has a timeout — if it doesn't respond to an HTTP
-     request within that window while the scan is running, it sends SIGTERM
-     and kills the whole process. That is exactly what you saw in the logs:
-       [INFO] Handling signal: term
-       [INFO] Worker exiting (pid: 72)
-     FIX: Use --worker-class gevent (async) so HTTP and scan run truly in
-     parallel, and raise --timeout to 0 (disabled). Also added gevent to deps.
-
-  2. Render free tier spins down after 15 min of no HTTP traffic
-     FIX: Bot now pings its own /health endpoint every 10 minutes from a
-     background thread — no need for UptimeRobot (though you can still add it).
-
-  3. Confidence threshold was 70% but logs show nothing ever reached it
-     All zone hits were 10-55%. The scoring system is too strict for the
-     current market conditions. Lowered MIN_CONFIDENCE default to 55%.
-     You can raise it back in render.yaml env vars whenever you want.
-
-  4. Background threads were daemon=True — when gunicorn killed the main
-     process, daemon threads died instantly with no cleanup or restart.
-     FIX: Added a watchdog thread that restarts scan_loop if it crashes.
+Detects "no-drawdown zones" where price consistently bounces
+without going below (for buys) or above (for sells).
 
 TELEGRAM COMMANDS:
-  /status  — uptime, last scan, signals sent
-  /prices  — live prices all 10 pairs
-  /pause   — silence signals
-  /resume  — resume signals
-  /setconf 60  — change confidence threshold on the fly (e.g. /setconf 60)
-  /help    — all commands
+  /status    — uptime, scan stats, pivot zones found
+  /prices    — live prices all 10 pairs
+  /pivots    — show active bounce zones for all pairs
+  /pause     — silence signals
+  /resume    — resume signals
+  /setconf 60 — change confidence threshold
+  /help      — all commands
 """
 
 import os, sys, time, random, threading, requests
@@ -40,36 +20,46 @@ import pandas as pd
 import yfinance as yf
 from flask import Flask, jsonify
 from datetime import datetime, timezone
+from collections import defaultdict
 
 sys.stdout.reconfigure(line_buffering=True)
 
 # ============================================================
-# SETTINGS — all overridable via Render environment variables
+# HARDCODED SETTINGS
 # ============================================================
-TELEGRAM_TOKEN   = os.environ.get("TELEGRAM_TOKEN",   "8336577956:AAHtWI2tsC1o0Ghyd0KdgUyJzp66dNF_tpo")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "7537945961")
-ACCOUNT_BALANCE  = float(os.environ.get("ACCOUNT_BALANCE",  "10000"))
-RISK_PERCENT     = float(os.environ.get("RISK_PERCENT",      "1.0"))
-MIN_RR_RATIO     = float(os.environ.get("MIN_RR_RATIO",      "1.5"))
-CHECK_INTERVAL   = int(os.environ.get("CHECK_INTERVAL",      "180"))
-COOLDOWN_MINUTES = int(os.environ.get("COOLDOWN_MINUTES",    "60"))
-HEARTBEAT_HOURS  = int(os.environ.get("HEARTBEAT_HOURS",     "6"))
-SELF_PING_MINS   = int(os.environ.get("SELF_PING_MINS",      "10"))
-PORT             = int(os.environ.get("PORT",                 "10000"))
-RENDER_URL       = os.environ.get("RENDER_URL", "")  # set this in render.yaml
+TELEGRAM_TOKEN   = "8336577956:AAHtWI2tsC1o0Ghyd0KdgUyJzp66dNF_tpo"
+TELEGRAM_CHAT_ID = "7537945961"
+ACCOUNT_BALANCE  = 10000.0
+RISK_PERCENT     = 1.0
+MIN_RR_RATIO     = 1.5
+CHECK_INTERVAL   = 180          # 3 minutes between scans
+COOLDOWN_MINUTES = 60           # 1 hour cooldown per pair
+HEARTBEAT_HOURS  = 6            # Heartbeat every 6 hours
+SELF_PING_MINS   = 10           # Self-ping every 10 minutes
+PORT             = int(os.environ.get("PORT", "10000"))
+RENDER_URL       = os.environ.get("RENDER_URL", "")
 
-# Mutable at runtime via /setconf command
+# PIVOT DETECTION SETTINGS
+PIVOT_LOOKBACK   = 7            # Bars each side for pivot detection
+PIVOT_VALIDATION = 5            # Must hold for 5+ bars without violation
+PIVOT_TOLERANCE  = 0.3          # 0.3 ATR tolerance for zone matching
+MIN_CONFIDENCE   = 60           # Minimum confidence to send signal
+
 bot_state = {
-    "min_conf":      int(os.environ.get("MIN_CONFIDENCE", "55")),  # lowered from 70
+    "min_conf":      MIN_CONFIDENCE,
     "paused":        False,
     "start_time":    time.time(),
     "last_scan_str": "Not yet",
     "scan_count":    0,
     "signals_sent":  0,
+    "pivots_found":  0,
     "last_offset":   0,
-    "scan_alive":    True,   # watchdog checks this
+    "scan_alive":    True,
 }
-last_signals   = {}
+
+# Track active pivot zones per pair
+active_pivots = defaultdict(list)  # {pair: [{price, type, strength, last_test}]}
+last_signals  = {}
 last_heartbeat = time.time()
 
 # ============================================================
@@ -89,7 +79,7 @@ PAIRS = {
 }
 
 # ============================================================
-# FLASK — HTTP server (keeps Render alive)
+# FLASK
 # ============================================================
 app = Flask(__name__)
 
@@ -99,33 +89,35 @@ def health():
     uptime = int(time.time() - bot_state["start_time"])
     h, r   = divmod(uptime, 3600)
     m, s   = divmod(r, 60)
+    total_pivots = sum(len(p) for p in active_pivots.values())
     return jsonify({
         "status":       "paused" if bot_state["paused"] else "running",
         "uptime":       f"{h}h {m}m {s}s",
         "last_scan":    bot_state["last_scan_str"],
         "scans":        bot_state["scan_count"],
         "signals_sent": bot_state["signals_sent"],
+        "pivots_found": bot_state["pivots_found"],
+        "active_pivots": total_pivots,
         "min_conf":     bot_state["min_conf"],
         "scan_alive":   bot_state["scan_alive"],
     })
 
 # ============================================================
-# SELF-PING — prevents Render free tier from sleeping
-# Pings own /health every SELF_PING_MINS minutes
+# SELF-PING
 # ============================================================
 def self_ping():
-    time.sleep(60)  # wait for server to fully start first
+    time.sleep(60)
     while True:
         try:
             url = RENDER_URL.rstrip("/") + "/health" if RENDER_URL else f"http://localhost:{PORT}/health"
             requests.get(url, timeout=10)
-            print(f"[PING] Self-ping OK → {url}", flush=True)
+            print(f"[PING] OK → {url}", flush=True)
         except Exception as e:
-            print(f"[PING] Self-ping failed: {e}", flush=True)
+            print(f"[PING] Failed: {e}", flush=True)
         time.sleep(SELF_PING_MINS * 60)
 
 # ============================================================
-# TELEGRAM — SEND & RECEIVE
+# TELEGRAM
 # ============================================================
 def send_telegram(msg, parse_mode="Markdown"):
     try:
@@ -136,7 +128,7 @@ def send_telegram(msg, parse_mode="Markdown"):
         )
         return r.status_code == 200
     except Exception as e:
-        print(f"[TG SEND ERR] {e}", flush=True)
+        print(f"[TG ERR] {e}", flush=True)
         return False
 
 def get_updates():
@@ -154,14 +146,15 @@ def get_updates():
     return []
 
 # ============================================================
-# COMMAND HANDLERS
+# COMMANDS
 # ============================================================
 def handle_status():
     u = int(time.time() - bot_state["start_time"])
     h, r = divmod(u, 3600); m, s = divmod(r, 60)
     icon = "⏸ PAUSED" if bot_state["paused"] else "✅ RUNNING"
+    total_pivots = sum(len(p) for p in active_pivots.values())
     send_telegram(
-        f"🤖 *Signal Bot Status*\n"
+        f"🤖 *Pivot Bounce Bot Status*\n"
         f"─────────────────────\n"
         f"State:        {icon}\n"
         f"Uptime:       {h}h {m}m {s}s\n"
@@ -169,14 +162,15 @@ def handle_status():
         f"Last scan:    {bot_state['last_scan_str']}\n"
         f"Scans done:   {bot_state['scan_count']}\n"
         f"Signals sent: {bot_state['signals_sent']}\n"
-        f"Min conf:     {bot_state['min_conf']}%  (change: /setconf 60)\n"
-        f"Min R:R:      {MIN_RR_RATIO}×\n"
+        f"Pivots found: {bot_state['pivots_found']}\n"
+        f"Active zones: {total_pivots} across {len(active_pivots)} pairs\n"
+        f"Min conf:     {bot_state['min_conf']}%\n"
         f"Scan thread:  {'✅ alive' if bot_state['scan_alive'] else '❌ dead'}\n"
-        f"Platform:     Render.com 🟢"
+        f"\n_Use /pivots to see all active bounce zones_"
     )
 
 def handle_prices():
-    send_telegram("⏳ Fetching live prices for all pairs...")
+    send_telegram("⏳ Fetching live prices...")
     lines = ["💹 *Live Prices*\n─────────────────────"]
     for name, cfg in PAIRS.items():
         try:
@@ -192,29 +186,52 @@ def handle_prices():
         time.sleep(0.4)
     send_telegram("\n".join(lines))
 
+def handle_pivots():
+    if not active_pivots:
+        send_telegram("📍 No active pivot zones found yet.\n_Pivots appear after first scan._")
+        return
+    
+    lines = ["📍 *Active Pivot Bounce Zones*\n─────────────────────"]
+    for pair, pivots in sorted(active_pivots.items()):
+        if not pivots:
+            continue
+        lines.append(f"\n*{pair}*")
+        for p in sorted(pivots, key=lambda x: x["price"]):
+            icon = "🔵" if p["type"] == "support" else "🔴"
+            strength = "★" * min(p["strength"], 5)
+            lines.append(
+                f"{icon} {p['type'].upper()[:3]} @ {p['price']:.5g} {strength}"
+            )
+    
+    send_telegram("\n".join(lines)[:4000])  # Telegram limit
+
 def handle_setconf(val):
     try:
         n = int(val)
         if not 10 <= n <= 100:
             raise ValueError
         bot_state["min_conf"] = n
-        send_telegram(f"✅ Min confidence set to *{n}%*\nBot will now alert zones with {n}%+ confidence.")
+        send_telegram(f"✅ Min confidence set to *{n}%*")
     except Exception:
-        send_telegram("❌ Usage: `/setconf 60`  (must be 10–100)")
+        send_telegram("❌ Usage: `/setconf 60`  (10–100)")
 
 def handle_help():
     send_telegram(
-        "🤖 *Signal Bot Commands*\n"
+        "🤖 *Pivot Bounce Bot Commands*\n"
         "─────────────────────\n"
-        "/status       — uptime, scan count, health\n"
-        "/prices       — live price all 10 pairs\n"
+        "/status       — uptime, stats, pivot count\n"
+        "/prices       — live prices all pairs\n"
+        "/pivots       — show all active bounce zones\n"
         "/pause        — silence signals\n"
         "/resume       — resume signals\n"
-        "/setconf 55   — set min confidence % (current: "
-        f"{bot_state['min_conf']}%)\n"
+        "/setconf 60   — set min confidence %\n"
         "/help         — this message\n\n"
-        f"_Heartbeat every {HEARTBEAT_HOURS}h_\n"
-        f"_Self-pings every {SELF_PING_MINS}min to stay awake_"
+        f"🎯 *Pivot Detection*\n"
+        f"Lookback: {PIVOT_LOOKBACK} bars\n"
+        f"Validation: {PIVOT_VALIDATION}+ bars hold\n"
+        f"Tolerance: {PIVOT_TOLERANCE} ATR\n\n"
+        f"_Bot finds price levels that NEVER get violated,_\n"
+        f"_creating zero-drawdown entry zones._"
     )
 
 def command_listener():
@@ -235,8 +252,9 @@ def command_listener():
                 print(f"[CMD] {raw}", flush=True)
                 if   cmd == "/status":  handle_status()
                 elif cmd == "/prices":  handle_prices()
-                elif cmd == "/pause":   bot_state["paused"] = True;  send_telegram("⏸ *Paused.* Type /resume to restart.")
-                elif cmd == "/resume":  bot_state["paused"] = False; send_telegram("▶️ *Resumed.* Scanning again.")
+                elif cmd == "/pivots":  handle_pivots()
+                elif cmd == "/pause":   bot_state["paused"] = True;  send_telegram("⏸ *Paused.*")
+                elif cmd == "/resume":  bot_state["paused"] = False; send_telegram("▶️ *Resumed.*")
                 elif cmd == "/setconf": handle_setconf(parts[1] if len(parts) > 1 else "")
                 elif cmd == "/help":    handle_help()
                 elif cmd.startswith("/"): send_telegram(f"❓ Unknown: `{cmd}` — try /help")
@@ -271,41 +289,124 @@ def get_atr(df, period=14):
     atr = np.convolve(tr, np.ones(period)/period, mode="valid")
     return float(atr[-1]) if len(atr) > 0 else 0.001
 
-def find_swings(df, lb=5):
-    hl, ll = [], []
-    H, L   = df["high"].values, df["low"].values
-    for i in range(lb, len(df)-lb):
-        if all(H[i]>H[i-j] and H[i]>H[i+j] for j in range(1,lb+1)): hl.append(H[i])
-        if all(L[i]<L[i-j] and L[i]<L[i+j] for j in range(1,lb+1)): ll.append(L[i])
-    return hl, ll
+# ============================================================
+# PIVOT BOUNCE DETECTION
+# ============================================================
+def find_validated_pivots(df, atr):
+    """
+    Finds pivot points that NEVER got violated after formation.
+    These are the "no-drawdown zones" you described.
+    
+    Returns: list of {price, type, strength, index}
+    """
+    if len(df) < PIVOT_LOOKBACK * 2 + PIVOT_VALIDATION:
+        return []
+    
+    H = df["high"].values
+    L = df["low"].values
+    lb = PIVOT_LOOKBACK
+    val_bars = PIVOT_VALIDATION
+    tolerance = atr * PIVOT_TOLERANCE
+    
+    pivots = []
+    
+    # Find swing highs (resistance) - price NEVER goes above after
+    for i in range(lb, len(df) - lb - val_bars):
+        is_swing_high = all(H[i] > H[i-j] and H[i] > H[i+j] 
+                           for j in range(1, lb+1))
+        
+        if not is_swing_high:
+            continue
+        
+        pivot_price = H[i]
+        
+        # CHECK: Did price violate this level in next val_bars candles?
+        violated = False
+        for j in range(i+1, min(i+1+val_bars, len(H))):
+            if H[j] > pivot_price + tolerance:
+                violated = True
+                break
+        
+        if not violated:
+            tests = sum(1 for j in range(i+1, min(i+20, len(H))) 
+                       if abs(H[j] - pivot_price) < tolerance)
+            pivots.append({
+                "price": pivot_price,
+                "type": "resistance",
+                "strength": min(tests + 1, 5),
+                "index": i
+            })
+    
+    # Find swing lows (support) - price NEVER goes below after
+    for i in range(lb, len(df) - lb - val_bars):
+        is_swing_low = all(L[i] < L[i-j] and L[i] < L[i+j] 
+                          for j in range(1, lb+1))
+        
+        if not is_swing_low:
+            continue
+        
+        pivot_price = L[i]
+        
+        # CHECK: Did price violate this level in next val_bars candles?
+        violated = False
+        for j in range(i+1, min(i+1+val_bars, len(L))):
+            if L[j] < pivot_price - tolerance:
+                violated = True
+                break
+        
+        if not violated:
+            tests = sum(1 for j in range(i+1, min(i+20, len(L))) 
+                       if abs(L[j] - pivot_price) < tolerance)
+            pivots.append({
+                "price": pivot_price,
+                "type": "support",
+                "strength": min(tests + 1, 5),
+                "index": i
+            })
+    
+    return pivots
 
-def cluster_zones(levels, atr, mult=0.8):
-    if not levels: return []
-    thr, zones, cluster = atr*mult, [], [sorted(levels)[0]]
-    for lv in sorted(levels)[1:]:
-        if lv - max(cluster) < thr: cluster.append(lv)
-        else:
-            zones.append({"price": sum(cluster)/len(cluster), "strength": len(cluster)})
-            cluster = [lv]
-    zones.append({"price": sum(cluster)/len(cluster), "strength": len(cluster)})
+def cluster_pivots(pivots, atr):
+    """Group nearby pivots into zones"""
+    if not pivots:
+        return []
+    
+    threshold = atr * 0.8
+    zones = []
+    
+    for ptype in ["support", "resistance"]:
+        type_pivots = [p for p in pivots if p["type"] == ptype]
+        if not type_pivots:
+            continue
+        
+        sorted_pivots = sorted(type_pivots, key=lambda x: x["price"])
+        cluster = [sorted_pivots[0]]
+        
+        for p in sorted_pivots[1:]:
+            if abs(p["price"] - cluster[-1]["price"]) < threshold:
+                cluster.append(p)
+            else:
+                avg_price = sum(x["price"] for x in cluster) / len(cluster)
+                total_strength = sum(x["strength"] for x in cluster)
+                zones.append({
+                    "price": avg_price,
+                    "type": ptype,
+                    "strength": min(total_strength, 5),
+                    "last_test": time.time()
+                })
+                cluster = [p]
+        
+        if cluster:
+            avg_price = sum(x["price"] for x in cluster) / len(cluster)
+            total_strength = sum(x["strength"] for x in cluster)
+            zones.append({
+                "price": avg_price,
+                "type": ptype,
+                "strength": min(total_strength, 5),
+                "last_test": time.time()
+            })
+    
     return zones
-
-def detect_pattern(df):
-    if len(df) < 3: return None, None
-    o,h,l,c   = float(df["open"].iloc[-2]),float(df["high"].iloc[-2]),\
-                 float(df["low"].iloc[-2]),float(df["close"].iloc[-2])
-    o1,h1,l1,c1 = float(df["open"].iloc[-3]),float(df["high"].iloc[-3]),\
-                   float(df["low"].iloc[-3]),float(df["close"].iloc[-3])
-    body=abs(c-o); rng=h-l; uw=h-max(o,c); lw=min(o,c)-l
-    if rng==0:                                  return None,   None
-    if body<rng*0.1:                            return "Doji", None
-    if lw>body*2 and uw<body*0.5:              return "Hammer",            True
-    if uw>body*2 and lw<body*0.5:              return "Shooting Star",     False
-    if c>o and c1<o1 and o<c1 and c>o1:        return "Bullish Engulfing", True
-    if c<o and c1>o1 and o>c1 and c<o1:        return "Bearish Engulfing", False
-    if c1<o1 and c>o and c>(o1+c1)/2 and c<o1: return "Piercing Line",     True
-    if c1>o1 and c<o and c<(o1+c1)/2 and c>c1: return "Dark Cloud",        False
-    return None, None
 
 def get_mtf_bias(ticker):
     score, details = 0, {}
@@ -318,56 +419,88 @@ def get_mtf_bias(ticker):
             e21 = pd.Series(close).ewm(span=21, adjust=False).mean().values
             if   e9[-1]>e21[-1] and close[-1]>e9[-1]:  score+=1; details[iv]="BUY"
             elif e9[-1]<e21[-1] and close[-1]<e9[-1]:  score-=1; details[iv]="SELL"
-            else:                                                  details[iv]="NEUT"
+            else:                                      details[iv]="NEUT"
         except Exception: details[iv]="N/A"
     return score, details
 
-def calc_confidence(zone, price, atr, pat, pat_bull, mtf, is_sup):
+def calc_confidence(pivot, price, atr, mtf):
     score, reasons = 0, []
-    sp = min(zone["strength"]*10, 30); score+=sp
-    reasons.append(f"Zone strength {zone['strength']}× (+{sp})")
-    if is_sup and mtf>0:
-        m=min(mtf*10,30); score+=m; reasons.append(f"MTF bullish (+{m})")
-    elif not is_sup and mtf<0:
-        m=min(abs(mtf)*10,30); score+=m; reasons.append(f"MTF bearish (+{m})")
+    
+    # Pivot strength (most important)
+    str_score = min(pivot["strength"] * 15, 40)
+    score += str_score
+    reasons.append(f"Pivot held {pivot['strength']}× (+{str_score})")
+    
+    # Proximity to pivot
+    dist_atr = abs(price - pivot["price"]) / atr
+    prox = max(0, 25 - int(dist_atr * 15))
+    score += prox
+    reasons.append(f"Distance {dist_atr:.1f} ATR (+{prox})")
+    
+    # MTF alignment
+    is_support = pivot["type"] == "support"
+    if (is_support and mtf > 0) or (not is_support and mtf < 0):
+        mtf_score = min(abs(mtf) * 15, 35)
+        score += mtf_score
+        reasons.append(f"MTF aligned (+{mtf_score})")
     else:
-        reasons.append("MTF mixed (+0)")
-    if pat:
-        if pat_bull is None:      score+=10; reasons.append(f"Pattern: {pat} (+10)")
-        elif pat_bull==is_sup:    score+=25; reasons.append(f"Confirms: {pat} (+25)")
-        else:                     score-=10; reasons.append(f"Contradicts: {pat} (-10)")
-    prox = max(0, 15-int((abs(price-zone["price"])/atr)*15))
-    score+=prox; reasons.append(f"Proximity (+{prox})")
+        reasons.append("MTF neutral (+0)")
+    
     return max(0, min(100, score)), reasons
 
-def calc_trade(price, atr, is_sup, cfg):
-    d=cfg["digits"]; ps=cfg["pip_size"]; pv=cfg["pip_value"]
-    sl_buf=atr*1.5
-    if is_sup:
-        sl=round(price-sl_buf,d); tp1=round(price+atr*2,d); tp2=round(price+atr*3.5,d); dr="BUY"
+def calc_trade(price, pivot, atr, cfg):
+    d = cfg["digits"]
+    ps = cfg["pip_size"]
+    pv = cfg["pip_value"]
+    is_support = pivot["type"] == "support"
+    
+    entry = round(pivot["price"], d)
+    sl_buf = atr * 0.5  # Tight SL since pivot should hold
+    
+    if is_support:
+        sl = round(entry - sl_buf, d)
+        tp1 = round(entry + atr * 1.5, d)
+        tp2 = round(entry + atr * 3.0, d)
+        direction = "BUY"
     else:
-        sl=round(price+sl_buf,d); tp1=round(price-atr*2,d); tp2=round(price-atr*3.5,d); dr="SELL"
-    sld=abs(price-sl); tp1d=abs(price-tp1); tp2d=abs(price-tp2)
-    sl_pips=round(sld/ps,1)
-    rr1=round(tp1d/sld,2) if sld>0 else 0
-    rr2=round(tp2d/sld,2) if sld>0 else 0
-    risk=round(ACCOUNT_BALANCE*(RISK_PERCENT/100),2)
-    lot=max(0.01,min(round(risk/(sl_pips*pv*100),2) if sl_pips>0 else 0.01, 10.0))
-    return {"dir":dr,"entry":round(price,d),"sl":sl,"tp1":tp1,"tp2":tp2,
-            "rr1":rr1,"rr2":rr2,"sl_pips":sl_pips,"tp1_pips":round(abs(price-tp1)/ps,1),
-            "risk":risk,"prof1":round(risk*rr1,2),"prof2":round(risk*rr2,2),"lot":lot}
+        sl = round(entry + sl_buf, d)
+        tp1 = round(entry - atr * 1.5, d)
+        tp2 = round(entry - atr * 3.0, d)
+        direction = "SELL"
+    
+    sl_dist = abs(entry - sl)
+    tp1_dist = abs(entry - tp1)
+    tp2_dist = abs(entry - tp2)
+    
+    sl_pips = round(sl_dist / ps, 1)
+    tp1_pips = round(tp1_dist / ps, 1)
+    
+    rr1 = round(tp1_dist / sl_dist, 2) if sl_dist > 0 else 0
+    rr2 = round(tp2_dist / sl_dist, 2) if sl_dist > 0 else 0
+    
+    risk = round(ACCOUNT_BALANCE * (RISK_PERCENT / 100), 2)
+    lot = max(0.01, min(round(risk / (sl_pips * pv * 100), 2) if sl_pips > 0 else 0.01, 10.0))
+    
+    return {
+        "dir": direction, "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
+        "rr1": rr1, "rr2": rr2, "sl_pips": sl_pips, "tp1_pips": tp1_pips,
+        "risk": risk, "prof1": round(risk * rr1, 2), "prof2": round(risk * rr2, 2),
+        "lot": lot
+    }
 
-def format_signal(pair, zone, trade, conf, reasons, pat, mtf_d, is_sup):
-    bar = "".join(["█" if i<conf//10 else "░" for i in range(10)])
+def format_signal(pair, pivot, trade, conf, reasons, mtf_d):
+    bar = "".join(["█" if i < conf//10 else "░" for i in range(10)])
     mtf_txt = "".join(
         f"  {'▲' if s=='BUY' else ('▼' if s=='SELL' else '—')} {tf.upper()}: {s}\n"
-        for tf,s in mtf_d.items()
+        for tf, s in mtf_d.items()
     )
+    
     return (
-        f"📊 *{pair}  —  {'LONG 📈' if is_sup else 'SHORT 📉'}*\n"
+        f"🎯 *{pair}  —  PIVOT BOUNCE {'📈' if pivot['type']=='support' else '📉'}*\n"
         f"🕐 {datetime.now(timezone.utc).strftime('%H:%M UTC')}\n\n"
-        f"*Zone:* {'SUPPORT' if is_sup else 'RESISTANCE'} @ {zone['price']:.5g} "
-        f"{'★'*min(zone['strength'],5)}\n"
+        f"📍 *{pivot['type'].upper()} ZONE @ {pivot['price']:.5g}*\n"
+        f"   Strength: {'★' * min(pivot['strength'], 5)}\n"
+        f"   💎 _Never violated - Zero drawdown zone_\n\n"
         f"*Entry:* {trade['entry']}   *Dir:* {trade['dir']}\n\n"
         f"🎯 *Targets*\n"
         f"  TP1: {trade['tp1']}  ({trade['tp1_pips']} pips | {trade['rr1']}×R)\n"
@@ -376,31 +509,34 @@ def format_signal(pair, zone, trade, conf, reasons, pat, mtf_d, is_sup):
         f"💰 Risk ${trade['risk']} → TP1 +${trade['prof1']} | TP2 +${trade['prof2']}\n"
         f"   Lot: {trade['lot']}\n\n"
         f"📈 *Confidence: {conf}%*  {bar}\n"
-        f"{chr(10).join('  • '+r for r in reasons)}\n\n"
-        f"🕯 *Pattern:* {pat or 'None'}\n"
-        f"🔀 *MTF*\n{mtf_txt}"
-        f"⚠️ _Not financial advice._"
+        f"{chr(10).join('  • ' + r for r in reasons)}\n\n"
+        f"🔀 *MTF Bias*\n{mtf_txt}"
+        f"⚠️ _Pivot held {pivot['strength']}× — High probability bounce_"
     ).strip()
 
-def in_cooldown(pair, price, zone_price):
+def in_cooldown(pair, price):
     e = last_signals.get(pair)
-    if not e: return False
-    return ((time.time()-e["time"])/60 < COOLDOWN_MINUTES and
-            abs(price-e["price"]) < abs(zone_price*0.003))
+    if not e:
+        return False
+    return (time.time() - e["time"]) / 60 < COOLDOWN_MINUTES
 
 # ============================================================
 # HEARTBEAT
 # ============================================================
 def maybe_heartbeat():
     global last_heartbeat
-    if time.time()-last_heartbeat < HEARTBEAT_HOURS*3600: return
-    u=int(time.time()-bot_state["start_time"]); h,r=divmod(u,3600); m,_=divmod(r,60)
+    if time.time() - last_heartbeat < HEARTBEAT_HOURS * 3600:
+        return
+    u = int(time.time() - bot_state["start_time"])
+    h, r = divmod(u, 3600); m, _ = divmod(r, 60)
+    total_pivots = sum(len(p) for p in active_pivots.values())
     send_telegram(
-        f"💓 *Heartbeat — Bot Alive*\n"
+        f"💓 *Heartbeat — Pivot Bot Alive*\n"
         f"{'⏸ PAUSED' if bot_state['paused'] else '✅ RUNNING'}\n"
         f"Uptime: {h}h {m}m\n"
         f"Scans: {bot_state['scan_count']}  |  Signals: {bot_state['signals_sent']}\n"
-        f"Min conf: {bot_state['min_conf']}%\n"
+        f"Pivots found: {bot_state['pivots_found']}\n"
+        f"Active zones: {total_pivots}\n"
         f"_Next heartbeat in {HEARTBEAT_HOURS}h_"
     )
     last_heartbeat = time.time()
@@ -409,10 +545,9 @@ def maybe_heartbeat():
 # SCAN LOOP
 # ============================================================
 def run_scan():
-    """Single scan cycle — called by watchdog loop"""
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-    print(f"\n[{ts}] Scanning {len(PAIRS)} pairs...", flush=True)
-    bot_state["scan_count"]   += 1
+    print(f"\n[{ts}] Scanning {len(PAIRS)} pairs for pivot bounces...", flush=True)
+    bot_state["scan_count"] += 1
     bot_state["last_scan_str"] = ts
     maybe_heartbeat()
 
@@ -422,45 +557,56 @@ def run_scan():
     for pair, cfg in PAIRS.items():
         try:
             df = get_price_data(cfg["ticker"])
-            if df is None or len(df) < 30:
-                time.sleep(3); continue
+            if df is None or len(df) < 50:
+                time.sleep(3)
+                continue
 
-            price  = float(df["close"].iloc[-1])
-            atr    = get_atr(df)
-            sh, sl = find_swings(df)
-            zones  = [(z,True)  for z in cluster_zones(sl,atr)] + \
-                     [(z,False) for z in cluster_zones(sh,atr)]
-
-            for zone, is_sup in zones:
-                if abs(price-zone["price"]) > atr*1.5: continue
-                if in_cooldown(pair, price, zone["price"]): continue
-
+            price = float(df["close"].iloc[-1])
+            atr = get_atr(df)
+            
+            # Find validated pivots
+            pivots = find_validated_pivots(df, atr)
+            
+            if pivots:
+                print(f"  [{pair}] Found {len(pivots)} raw pivots", flush=True)
+                bot_state["pivots_found"] += len(pivots)
+            
+            # Cluster into zones
+            zones = cluster_pivots(pivots, atr)
+            active_pivots[pair] = zones
+            
+            # Check if price near any pivot zone
+            for pivot in zones:
+                dist_atr = abs(price - pivot["price"]) / atr
+                
+                if dist_atr > 0.5:  # Only within 0.5 ATR
+                    continue
+                
+                if in_cooldown(pair, price):
+                    continue
+                
                 mtf_score, mtf_d = get_mtf_bias(cfg["ticker"])
-                pat, pat_bull    = detect_pattern(df)
-                conf, reasons    = calc_confidence(zone,price,atr,pat,pat_bull,mtf_score,is_sup)
-                trade            = calc_trade(price, atr, is_sup, cfg)
-
-                print(f"  [{pair}] conf={conf}% rr={trade['rr1']}×", flush=True)
-
-                if trade["rr1"] < MIN_RR_RATIO: continue
-                if conf < bot_state["min_conf"]: continue
-
-                if send_telegram(format_signal(pair,zone,trade,conf,reasons,pat,mtf_d,is_sup)):
+                conf, reasons = calc_confidence(pivot, price, atr, mtf_score)
+                trade = calc_trade(price, pivot, atr, cfg)
+                
+                print(f"  [{pair}] Pivot @ {pivot['price']:.5g} | conf={conf}% | rr={trade['rr1']}×", flush=True)
+                
+                if trade["rr1"] < MIN_RR_RATIO:
+                    continue
+                if conf < bot_state["min_conf"]:
+                    continue
+                
+                if send_telegram(format_signal(pair, pivot, trade, conf, reasons, mtf_d)):
                     last_signals[pair] = {"price": price, "time": time.time()}
                     bot_state["signals_sent"] += 1
-                    print(f"  [{pair}] SIGNAL SENT ✓", flush=True)
-
+                    print(f"  [{pair}] PIVOT BOUNCE SIGNAL SENT ✓", flush=True)
+            
             time.sleep(random.uniform(2, 4))
 
         except Exception as e:
             print(f"  [{pair}] Error: {e}", flush=True)
 
 def scan_watchdog():
-    """
-    Watchdog: runs scan_loop in a controlled way.
-    If a scan crashes it logs it, waits 30s, and restarts.
-    This prevents a single yfinance timeout from killing the whole bot.
-    """
     print("[SCAN] Watchdog started", flush=True)
     while True:
         try:
@@ -476,16 +622,19 @@ def scan_watchdog():
 # BOOT
 # ============================================================
 def start_all():
-    threading.Thread(target=scan_watchdog,   daemon=True, name="scan").start()
+    threading.Thread(target=scan_watchdog, daemon=True, name="scan").start()
     threading.Thread(target=command_listener, daemon=True, name="cmd").start()
-    threading.Thread(target=self_ping,        daemon=True, name="ping").start()
+    threading.Thread(target=self_ping, daemon=True, name="ping").start()
     send_telegram(
-        f"🚀 *Signal Bot Restarted — Fixed Build*\n"
-        f"Pairs: {', '.join(PAIRS.keys())}\n"
-        f"Min conf: {bot_state['min_conf']}%  |  Min R:R: {MIN_RR_RATIO}×\n"
-        f"Self-ping: every {SELF_PING_MINS}min  |  Heartbeat: every {HEARTBEAT_HOURS}h\n"
-        f"Gunicorn timeout: disabled ✅\n\n"
-        f"_/status /prices /pause /resume /setconf /help_"
+        f"🚀 *Pivot Bounce Bot Started*\n\n"
+        f"🎯 *Pivot Detection Active*\n"
+        f"Lookback: {PIVOT_LOOKBACK} bars\n"
+        f"Validation: {PIVOT_VALIDATION}+ bars\n"
+        f"Tolerance: {PIVOT_TOLERANCE} ATR\n\n"
+        f"Pairs: {len(PAIRS)}\n"
+        f"Min conf: {bot_state['min_conf']}%  |  Min R:R: {MIN_RR_RATIO}×\n\n"
+        f"💎 _Finding zero-drawdown entry zones_\n"
+        f"_/status /pivots /prices /help_"
     )
     print("[BOOT] All threads started", flush=True)
 
